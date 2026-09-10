@@ -9,24 +9,20 @@ graph:
   add_self_loops: true
 
 model:
-  hidden_dim: 256      
-  embedding_dim: 128      
-  num_layers: 2         
+  hidden_dim: 256
+  embedding_dim: 128
+  num_layers: 2
   dropout: 0.6
 
 training:
   learning_rate: 0.001
-  weight_decay: 0.0001  
-  epochs: 200          
+  weight_decay: 0.0001
+  epochs: 200
   patience: 30
   k_folds: 5
   use_cuda: true
 
 data:
   feature_cols: ['Con_total', 'Num_sample', 'Con_avg', 'Con_med', 'Fre']
-  target_col: 'Label' 
+  target_col: 'Label'
   derive_features: true
-
-feature:
-  variance_threshold: 0.001  
-  add_domain_features: True

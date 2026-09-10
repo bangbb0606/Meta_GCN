@@ -23,8 +23,10 @@ def apply_log1p_based_on_train(train_X, val_X):
     val_log = val_X.copy()
     for col in range(train_X.shape[1]):
         if np.all(train_X[:, col] >= 0):
-            train_log[:, col] = np.log1p(train_X[:, col])
-            val_log[:, col] = np.log1p(val_X[:, col])
+            # clip to 0 first so a negative validation outlier (outside the
+            # training range) does not turn log1p into NaN
+            train_log[:, col] = np.log1p(np.clip(train_X[:, col], 0, None))
+            val_log[:, col] = np.log1p(np.clip(val_X[:, col], 0, None))
         # otherwise keep unchanged
     return train_log, val_log
 
@@ -137,6 +139,20 @@ def train_and_validate(model, train_data, val_data, config, fold=None, val_mask=
                 f'Fold {fold}, Epoch: {epoch:03d}, Train Loss: {loss.item():.4f}, Val Loss: {val_loss.item():.4f}, Val Acc: {acc:.4f}, LR: {current_lr:.6f}')
 
     metrics_tracker.save_to_excel(fold)
+
+    # Reload the best checkpoint (lowest validation loss) and re-run inference
+    # so the returned predictions match the saved model, not the last epoch.
+    best_path = os.path.join(config['paths']['results_dir'], f'best_model_fold_{fold}.pth')
+    if os.path.exists(best_path):
+        model.load_state_dict(torch.load(best_path, map_location=device))
+    model.eval()
+    with torch.no_grad():
+        val_out, _ = model(val_data.x, val_data.edge_index)
+        val_out_masked = val_out[val_mask]
+        pred = val_out_masked.argmax(dim=1)
+        pred_proba = F.softmax(val_out_masked, dim=1)
+        val_y_masked = val_data.y[val_mask]
+
     pred_np = pred.cpu().numpy()
     proba_np = pred_proba.cpu().numpy()
     y_true_np = val_y_masked.cpu().numpy()
