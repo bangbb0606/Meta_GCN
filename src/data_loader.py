@@ -25,6 +25,15 @@ def load_data(config):
     target_col = config['data']['target_col']
     derive_features = config['data'].get('derive_features', True)
 
+    # Keep only feature columns present in the CSV.
+    missing_cols = [c for c in feature_cols if c not in df.columns]
+    if missing_cols:
+        print(f"Warning: feature columns {missing_cols} not found in the dataset; skipping them.")
+        feature_cols = [c for c in feature_cols if c in df.columns]
+    if not feature_cols:
+        print("Error: no valid feature columns remain after filtering.")
+        return None
+
     df_features = df[feature_cols].copy()
     df_features = df_features.fillna(0)
 

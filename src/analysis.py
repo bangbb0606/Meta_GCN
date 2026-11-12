@@ -330,6 +330,7 @@ def plot_combined_node_importance(model, embeddings, data, config, fold=None):
     combined_df['General Score'] = combined_df[list(methods.keys())].mean(axis=1)
     combined_df = combined_df.sort_values(by='Discriminative Score', ascending=False).reset_index(drop=True)
     combined_df['Combined Importance Score'] = combined_df['Discriminative Score']
+    combined_df['Score'] = combined_df['Combined Importance Score']
 
     if fold:
         excel_path = os.path.join(results_dir, f'combined_node_importance_fold_{fold}.xlsx')
@@ -383,6 +384,8 @@ def plot_combined_node_importance(model, embeddings, data, config, fold=None):
     plt.savefig(heatmap_path, dpi=300, bbox_inches='tight')
     plt.close()
     print(f"Method comparison heatmap (fold {fold}) saved to: {heatmap_path}")
+
+    return combined_df
 
 
 def plot_pollutant_region_heatmap(model, data, config, fold=None):
@@ -498,10 +501,110 @@ def run_all_analyses(model, data, config, y_true=None, y_pred=None, fold=None):
     node_dfs['pagerank'] = plot_node_importance_pagerank(data, config, fold)
     node_dfs['boundary'] = plot_node_importance_boundary(embeddings, data, config, fold)
 
-    plot_combined_node_importance(model, embeddings, data, config, fold)
+    combined_df = plot_combined_node_importance(model, embeddings, data, config, fold)
+    node_dfs['combined'] = combined_df
     plot_pollutant_region_heatmap(model, data, config, fold)
 
     return {
         'feature_importance': imp,
         'node_dfs': node_dfs
     }
+
+
+def compute_full_node_importance(model, data, config):
+    """Node (pollutant) importance over the *full* graph, mapped to global names.
+
+    Unlike the per-fold helpers above (which only rank the validation nodes and
+    therefore place each pollutant in exactly one fold), this function scores
+    every node in ``data`` (which, in the CV loop, contains all train+val nodes).
+    That means every pollutant receives a score in every fold, which is what
+    makes a cross-fold *stability* analysis possible (see ``src.stability``).
+
+    Returns a DataFrame with columns ``Pollutant Name``, ``Label``, one column
+    per method and the weighted ``Score`` (the discriminative score).
+    """
+    dev = data.x.device
+    num_nodes = data.num_nodes
+    names = [data.idx_to_pollutant[i] for i in range(num_nodes)]
+    y = data.y.cpu().numpy()
+
+    model.eval()
+    with torch.no_grad():
+        _, embeddings = model(data.x, data.edge_index)
+    emb = embeddings.cpu().numpy()
+
+    magnitude = np.linalg.norm(emb, axis=1)
+    variance = np.var(emb, axis=1)
+
+    # Gradient-based importance over all nodes (loss still defined on val_mask).
+    data.x.requires_grad_(True)
+    out, _ = model(data.x, data.edge_index)
+    loss = F.cross_entropy(out[data.val_mask], data.y[data.val_mask])
+    loss.backward()
+    gradient = torch.norm(data.x.grad, dim=1).cpu().numpy()
+    model.zero_grad()
+    data.x.grad = None
+    data.x.requires_grad_(False)
+
+    # Perturbation importance (fixed-seed noise for reproducibility).
+    original_x = data.x.clone()
+    with torch.no_grad():
+        out_orig, _ = model(original_x, data.edge_index)
+        prob_orig = F.softmax(out_orig, dim=1).cpu().numpy()
+    g = torch.Generator(device=dev).manual_seed(0)
+    noise = torch.randn(original_x.shape, device=dev, generator=g) * 0.5
+    perturbed_x = original_x + noise
+    with torch.no_grad():
+        out_pert, _ = model(perturbed_x, data.edge_index)
+        prob_pert = F.softmax(out_pert, dim=1).cpu().numpy()
+    perturbation = np.mean(np.abs(prob_orig - prob_pert), axis=1)
+
+    # PageRank on the symmetrised adjacency (device-agnostic).
+    adj = torch.zeros((num_nodes, num_nodes), device=dev)
+    adj[data.edge_index[0], data.edge_index[1]] = 1.0
+    adj = adj + adj.T
+    adj = torch.clamp(adj, max=1.0)
+    deg = adj.sum(dim=1).clamp(min=1e-8)
+    norm_adj = adj / deg[:, None]
+    damping = 0.85
+    pagerank = torch.ones(num_nodes, device=dev) / num_nodes
+    for _ in range(50):
+        pagerank = (1 - damping) / num_nodes + damping * norm_adj.T @ pagerank
+    pagerank = pagerank.cpu().numpy()
+
+    # Class-boundary distance (requires binary labels).
+    if len(np.unique(y)) == 2:
+        class0_center = emb[y == 0].mean(axis=0)
+        class1_center = emb[y == 1].mean(axis=0)
+        dist0 = np.linalg.norm(emb - class0_center, axis=1)
+        dist1 = np.linalg.norm(emb - class1_center, axis=1)
+        boundary = 1.0 / (np.abs(dist0 - dist1) + 1e-8)
+    else:
+        boundary = np.zeros(num_nodes)
+
+    methods = {
+        'Variance': variance,
+        'Magnitude': magnitude,
+        'Gradient': gradient,
+        'Perturbation': perturbation,
+        'PageRank': pagerank,
+        'Boundary': boundary,
+    }
+
+    df = pd.DataFrame({'Pollutant Name': names, 'Label': y})
+    for name, scores in methods.items():
+        rank = pd.Series(scores).rank(ascending=False)
+        df[name] = 1 - (rank - 1) / (len(rank) - 1)
+
+    weights = {
+        'Boundary': 0.45,
+        'Perturbation': 0.30,
+        'Gradient': 0.20,
+        'Magnitude': 0.05,
+        'Variance': 0.00,
+        'PageRank': 0.00,
+    }
+    active_methods = [m for m in methods.keys() if weights.get(m, 0) > 0]
+    df['Score'] = sum(df[m] * weights[m] for m in active_methods)
+    df = df.sort_values('Score', ascending=False).reset_index(drop=True)
+    return df

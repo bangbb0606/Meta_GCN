@@ -1,7 +1,7 @@
 paths:
   data_dir: 'data/'
   results_dir: 'results/'
-  dataset_filename: 'data.csv'
+  dataset_filename: 'data_MinTai.csv'
 
 graph:
   construction_strategy: 'knn'
@@ -26,3 +26,11 @@ data:
   feature_cols: ['Con_total', 'Num_sample', 'Con_avg', 'Con_med', 'Fre']
   target_col: 'Label'
   derive_features: true
+
+analysis:
+  # Simpler baseline models are compared with the same stratified CV splits and
+  # preprocessing; this is the seed for their stochastic components.
+  baseline_seed: 42
+  # Sizes at which the top-k pollutant ("regional indicator") set overlap
+  # (Jaccard) is evaluated across folds.
+  stability_top_k: [10, 20, 30]

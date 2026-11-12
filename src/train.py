@@ -6,9 +6,12 @@ from sklearn.preprocessing import RobustScaler
 from sklearn.metrics.pairwise import rbf_kernel
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score, auc, \
     precision_recall_curve
-from src.analysis import run_all_analyses, save_average_feature_importance, save_average_node_importance
+from src.analysis import run_all_analyses, save_average_feature_importance, save_average_node_importance, \
+    compute_full_node_importance
 from src.metrics import MetricsTracker, calculate_final_metrics, save_final_metrics
 from src.graph_constructor import GraphConstructor
+from src.baselines import run_baselines, gcn_summary_long, plot_model_comparison
+from src.stability import feature_importance_stability, node_importance_stability, cross_model_feature_agreement
 import torch_geometric.data
 import os
 import pandas as pd
@@ -174,9 +177,11 @@ def train_model_with_cv(model_class, data, config):
 
     all_feature_importances = []
     all_node_dfs_map = {method: [] for method in
-                        ['variance', 'magnitude', 'gradient', 'perturbation', 'pagerank', 'boundary']}
+                        ['variance', 'magnitude', 'gradient', 'perturbation', 'pagerank', 'boundary', 'combined']}
+    all_full_node_dfs = []
 
-    for fold, (train_idx, val_idx) in enumerate(skf.split(full_x, full_y)):
+    splits = list(skf.split(full_x, full_y))
+    for fold, (train_idx, val_idx) in enumerate(splits):
         print(f"\n{'=' * 20} Fold {fold + 1}/{k_folds} {'=' * 20}")
 
         # log1p
@@ -199,7 +204,8 @@ def train_model_with_cv(model_class, data, config):
         train_data.region_to_idx = data.region_to_idx
         train_data.idx_to_region = data.idx_to_region
         train_data.feature_names = data.feature_names
-        train_data.idx_to_pollutant = data.idx_to_pollutant
+        # Node order here is train_idx (0..n_train-1): map back to original row names.
+        train_data.idx_to_pollutant = {i: data.idx_to_pollutant[int(train_idx[i])] for i in range(len(train_idx))}
 
         # Validation
         val_graph_x = np.vstack([train_X, val_X])
@@ -214,7 +220,11 @@ def train_model_with_cv(model_class, data, config):
         val_data.region_to_idx = data.region_to_idx
         val_data.idx_to_region = data.idx_to_region
         val_data.feature_names = data.feature_names
-        val_data.idx_to_pollutant = data.idx_to_pollutant
+        # val_data node order is [train_idx..., val_idx...]: map each position to
+        # its original row name, otherwise the "identified pollutants" would be
+        # labelled with the wrong compound names.
+        val_orig_idx = np.concatenate([train_idx, val_idx])
+        val_data.idx_to_pollutant = {i: data.idx_to_pollutant[int(val_orig_idx[i])] for i in range(len(val_orig_idx))}
 
         n_train_nodes = len(train_idx)
         n_val_nodes = len(val_idx)
@@ -270,6 +280,10 @@ def train_model_with_cv(model_class, data, config):
         for method, df in fold_results['node_dfs'].items():
             all_node_dfs_map[method].append(df)
 
+        # Full-graph node importance (every pollutant scored every fold) for the
+        # cross-fold stability evaluation of the "regional indicators".
+        all_full_node_dfs.append(compute_full_node_importance(model, val_data, config))
+
     class_names = [data.idx_to_region[i] for i in range(len(data.region_to_idx))]
     all_y_pred_proba_np = np.vstack(all_y_pred_proba)
     final_metrics = calculate_final_metrics(all_y_true, all_y_pred, all_y_pred_proba_np)
@@ -289,3 +303,28 @@ def train_model_with_cv(model_class, data, config):
     for method, dfs in all_node_dfs_map.items():
         if dfs:
             save_average_node_importance(dfs, method, config)
+
+    # ------------------------------------------------------------------
+    # Reviewer response: (1) baseline comparison, (2) importance stability.
+    # ------------------------------------------------------------------
+    analysis_cfg = config.get('analysis', {})
+    baseline_seed = analysis_cfg.get('baseline_seed', 42)
+    stability_top_k = tuple(analysis_cfg.get('stability_top_k', [10, 20, 30]))
+
+    # (1) Simpler non-graph baselines with identical CV splits & preprocessing.
+    baseline_summary, baseline_per_fold, rf_importances = run_baselines(
+        full_x, full_y, config, splits, seed=baseline_seed)
+    plot_model_comparison(gcn_summary_long(fold_metrics), baseline_summary, config)
+
+    # (2a) Descriptor-level feature importance stability across folds.
+    feature_importance_stability(all_feature_importances, data.feature_names, config)
+
+    # (2b) Pollutant (regional indicator) importance stability across folds.
+    if len(all_full_node_dfs) >= 2:
+        node_importance_stability(all_full_node_dfs, config, top_k=stability_top_k)
+
+    # (2c) Cross-model agreement (GCN gradient vs Random Forest Gini).
+    rf_importances = np.asarray(rf_importances)
+    if rf_importances.ndim == 2 and rf_importances.shape[0] == len(all_feature_importances):
+        cross_model_feature_agreement(
+            np.asarray(all_feature_importances), rf_importances, data.feature_names, config)
